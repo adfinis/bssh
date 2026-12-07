@@ -3,21 +3,23 @@ package main
 import (
 	"bytes"
 	"errors"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/adfinis/bssh/config"
 	"github.com/adrg/xdg"
 )
 
 var testHosts = []host{
-	{ip: "10.0.0.1", value: "10.0.0.1 -l root", comment: "fw-01.example.com"},
-	{ip: "2001:db8::1", value: "2001:db8::1", comment: "vm-01.example.com"},
-	{ip: "192.0.2.1", value: "192.0.2.1", comment: "vm-01.example.com"},
-	{ip: "192.0.2.2", value: "192.0.2.2 -l admin", comment: "vm-02.example.com"},
-	{ip: "192.0.2.2", value: "192.0.2.2 -l root", comment: "vm-02.example.com"},
-	{ip: "192.0.2.9", value: "192.0.2.9 -l root"},
+	{IP: "10.0.0.1", Value: "10.0.0.1 -l root", Comment: "fw-01.example.com"},
+	{IP: "2001:db8::1", Value: "2001:db8::1", Comment: "vm-01.example.com"},
+	{IP: "192.0.2.1", Value: "192.0.2.1", Comment: "vm-01.example.com"},
+	{IP: "192.0.2.2", Value: "192.0.2.2 -l admin", Comment: "vm-02.example.com"},
+	{IP: "192.0.2.2", Value: "192.0.2.2 -l root", Comment: "vm-02.example.com"},
+	{IP: "192.0.2.9", Value: "192.0.2.9 -l root"},
 }
 
 func TestBuildCompletions(t *testing.T) {
@@ -85,7 +87,7 @@ func TestExpandHostAlias(t *testing.T) {
 func TestHostCompletionsByIPIncludesCommentedHosts(t *testing.T) {
 	// 192.0.2.9 has no comment, so it is in the alias list as a bare IP;
 	// the commented hosts must still be completable by IP.
-	got, _ := hostCompletions(testHosts, "192.0.2.")
+	got := hostCompletions(testHosts, "192.0.2.")
 	for _, want := range []string{
 		"192.0.2.9 -l root",
 		"192.0.2.1\tvm-01.example.com",
@@ -102,7 +104,7 @@ func TestHostCompletionsByIPIncludesCommentedHosts(t *testing.T) {
 }
 
 func TestHostCompletionsFallsBackToIPEntries(t *testing.T) {
-	got, _ := hostCompletions(testHosts[:1], "example")
+	got := hostCompletions(testHosts[:1], "example")
 	want := []string{"10.0.0.1 -l root\tfw-01.example.com"}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("got %q, want %q", got, want)
@@ -115,17 +117,81 @@ func testCfg(t *testing.T) *config.Config {
 	return &config.Config{Username: "u", Hostname: "bastion.example.com"}
 }
 
-func TestResolveHostAliasDoesNotFetchWhenCacheExists(t *testing.T) {
-	cfg := testCfg(t)
-	if err := writeHostCache(cfg, map[string]string{"fw-01.example.com": "10.0.0.1"}); err != nil {
-		t.Fatal(err)
-	}
-	fetch := func(*config.Config) ([]host, error) {
-		t.Error("fetched hosts although a cache exists")
+func noFetch(t *testing.T) func(*config.Config) ([]host, error) {
+	return func(*config.Config) ([]host, error) {
+		t.Error("fetched hosts although the cache is usable")
 		return nil, errors.New("unexpected")
 	}
+}
+
+// ageHostCache makes the cache look like it was written the given duration ago.
+func ageHostCache(t *testing.T, cfg *config.Config, age time.Duration) {
+	path, err := hostCachePath(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-age)
+	if err := os.Chtimes(path, old, old); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCachedHostsUsesFreshCache(t *testing.T) {
+	cfg := testCfg(t)
+	if err := writeHostCache(cfg, testHosts); err != nil {
+		t.Fatal(err)
+	}
+	ageHostCache(t, cfg, 4*time.Minute)
+	got, err := cachedHosts(cfg, 5*time.Minute, noFetch(t))
+	if err != nil || !reflect.DeepEqual(got, testHosts) {
+		t.Errorf("got %v, %v, want %v", got, err, testHosts)
+	}
+}
+
+func TestCachedHostsRefetchesExpiredCache(t *testing.T) {
+	cfg := testCfg(t)
+	if err := writeHostCache(cfg, testHosts[:1]); err != nil {
+		t.Fatal(err)
+	}
+	ageHostCache(t, cfg, 6*time.Minute)
+	fetch := func(*config.Config) ([]host, error) { return testHosts, nil }
+	got, err := cachedHosts(cfg, 5*time.Minute, fetch)
+	if err != nil || !reflect.DeepEqual(got, testHosts) {
+		t.Errorf("got %v, %v, want %v", got, err, testHosts)
+	}
+	// the fetched hosts were cached again
+	got, err = cachedHosts(cfg, 5*time.Minute, noFetch(t))
+	if err != nil || !reflect.DeepEqual(got, testHosts) {
+		t.Errorf("after refetch: got %v, %v, want %v", got, err, testHosts)
+	}
+}
+
+func TestCachedHostsRefetchesUnreadableCache(t *testing.T) {
+	cfg := testCfg(t)
+	path, err := hostCachePath(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// e.g. the alias map an earlier version cached
+	if err := os.WriteFile(path, []byte(`{"fw-01.example.com":"10.0.0.1"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fetch := func(*config.Config) ([]host, error) { return testHosts, nil }
+	got, err := cachedHosts(cfg, 0, fetch)
+	if err != nil || !reflect.DeepEqual(got, testHosts) {
+		t.Errorf("got %v, %v, want %v", got, err, testHosts)
+	}
+}
+
+func TestResolveHostAliasDoesNotFetchWhenCacheExists(t *testing.T) {
+	cfg := testCfg(t)
+	if err := writeHostCache(cfg, testHosts); err != nil {
+		t.Fatal(err)
+	}
+	// connecting uses the cache regardless of its age
+	ageHostCache(t, cfg, 30*24*time.Hour)
 	args := []string{"realhost.example.com"}
-	if got := resolveHostAlias(cfg, args, fetch); !reflect.DeepEqual(got, args) {
+	if got := resolveHostAlias(cfg, args, noFetch(t)); !reflect.DeepEqual(got, args) {
 		t.Errorf("got %q, want %q", got, args)
 	}
 }

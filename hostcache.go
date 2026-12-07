@@ -2,12 +2,11 @@ package main
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"charm.land/log/v2"
 	"github.com/adfinis/bssh/config"
@@ -19,12 +18,12 @@ func hostCachePath(cfg *config.Config) (string, error) {
 	return xdg.CacheFile(filepath.Join("bssh", name))
 }
 
-func writeHostCache(cfg *config.Config, aliases map[string]string) error {
+func writeHostCache(cfg *config.Config, hosts []host) error {
 	path, err := hostCachePath(cfg)
 	if err != nil {
 		return err
 	}
-	data, err := json.Marshal(aliases)
+	data, err := json.Marshal(hosts)
 	if err != nil {
 		return err
 	}
@@ -35,20 +34,48 @@ func writeHostCache(cfg *config.Config, aliases map[string]string) error {
 	return os.Rename(tmp, path)
 }
 
-func readHostCache(cfg *config.Config) (map[string]string, error) {
+// readHostCache reads the cached hosts, unless they are older than maxAge.
+// A maxAge of 0 means the cache never expires.
+func readHostCache(cfg *config.Config, maxAge time.Duration) ([]host, error) {
 	path, err := hostCachePath(cfg)
 	if err != nil {
 		return nil, err
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if age := time.Since(info.ModTime()); maxAge > 0 && age > maxAge {
+		return nil, fmt.Errorf("host cache expired %s ago", (age - maxAge).Round(time.Second))
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	var aliases map[string]string
-	if err := json.Unmarshal(data, &aliases); err != nil {
+	var hosts []host
+	if err := json.Unmarshal(data, &hosts); err != nil {
 		return nil, err
 	}
-	return aliases, nil
+	return hosts, nil
+}
+
+// cachedHosts returns the hosts from the cache. If the cache is missing, unreadable
+// or older than maxAge, the hosts are fetched and cached instead.
+func cachedHosts(cfg *config.Config, maxAge time.Duration, fetch func(*config.Config) ([]host, error)) ([]host, error) {
+	hosts, err := readHostCache(cfg, maxAge)
+	if err == nil {
+		return hosts, nil
+	}
+	log.Debug("Host cache not usable, fetching hosts from bastion", "reason", err)
+
+	hosts, err = fetch(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if err := writeHostCache(cfg, hosts); err != nil {
+		log.Debug("Failed to write host cache", "error", err)
+	}
+	return hosts, nil
 }
 
 // expandHostAlias replaces the first argument that is a known alias with its target.
@@ -70,25 +97,16 @@ func expandHostAlias(args []string, aliases map[string]string) ([]string, bool) 
 	return args, false
 }
 
-// resolveHostAlias expands a host comment to its target using the cache written by
-// shell completion. The hosts are only fetched if there is no cache yet, so that
-// connecting to a host that is not an alias costs no extra bastion round-trip.
+// resolveHostAlias expands a host comment to its target. The cache is used regardless
+// of its age, so that connecting costs no extra bastion round-trip: completing
+// refreshes it, and it is only fetched here if there is none yet.
 func resolveHostAlias(cfg *config.Config, args []string, fetch func(*config.Config) ([]host, error)) []string {
-	aliases, err := readHostCache(cfg)
-	if errors.Is(err, fs.ErrNotExist) {
-		log.Debug("No host cache, fetching hosts from bastion")
-		hosts, err := fetch(cfg)
-		if err != nil {
-			log.Warn("Failed to fetch hosts from bastion", "error", err)
-			return args
-		}
-		_, aliases = buildCompletions(hosts)
-		if err := writeHostCache(cfg, aliases); err != nil {
-			log.Debug("Failed to write host cache", "error", err)
-		}
-	} else if err != nil {
-		log.Debug("Failed to read host cache", "error", err)
+	hosts, err := cachedHosts(cfg, 0, fetch)
+	if err != nil {
+		log.Warn("Failed to fetch hosts from bastion", "error", err)
+		return args
 	}
+	_, aliases := buildCompletions(hosts)
 
 	expanded, ok := expandHostAlias(args, aliases)
 	if ok {

@@ -8,8 +8,8 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"time"
 
-	"charm.land/log/v2"
 	"github.com/adfinis/bastion-go"
 	"github.com/adfinis/bssh/config"
 	"github.com/adfinis/bssh/openbao"
@@ -19,10 +19,14 @@ import (
 )
 
 type host struct {
-	ip      string
-	value   string
-	comment string
+	IP      string `json:"ip"`
+	Value   string `json:"value"`
+	Comment string `json:"comment,omitempty"`
 }
+
+// hostCacheTTL is how long completion reuses the cached hosts, so that a sequence
+// of tab presses costs a single bastion round-trip.
+const hostCacheTTL = 5 * time.Minute
 
 // completeHosts provides shell completion for bastion host targets.
 // It uses the bastion-go library to query available accesses via the Bastion API.
@@ -36,18 +40,14 @@ func completeHosts(_ *cobra.Command, args []string, toComplete string) ([]string
 		return nil, cobra.ShellCompDirectiveError
 	}
 
-	hosts, err := fetchHosts(cfg)
+	hosts, err := cachedHosts(cfg, hostCacheTTL, fetchHosts)
 	if err != nil {
 		return nil, cobra.ShellCompDirectiveError
 	}
 
-	entries, aliases := hostCompletions(hosts, toComplete)
+	entries := hostCompletions(hosts, toComplete)
 	if os.Getenv("BSSH_COMP_SUBSTRING") != "" {
 		entries = substringCompletions(hosts, toComplete)
-	}
-
-	if err := writeHostCache(cfg, aliases); err != nil {
-		log.Debug("Failed to write host cache", "error", err)
 	}
 
 	return entries, cobra.ShellCompDirectiveNoFileComp | cobra.ShellCompDirectiveKeepOrder
@@ -135,24 +135,24 @@ func fetchHosts(cfg *config.Config) ([]host, error) {
 			}
 
 			hosts = append(hosts, host{
-				ip:      acl.IP,
-				value:   value,
-				comment: lo.FromPtr(acl.UserComment),
+				IP:      acl.IP,
+				Value:   value,
+				Comment: lo.FromPtr(acl.UserComment),
 			})
 		}
 	}
 
 	sort.Slice(hosts, func(i, j int) bool {
-		if hosts[i].comment != hosts[j].comment {
-			return hosts[i].comment < hosts[j].comment
+		if hosts[i].Comment != hosts[j].Comment {
+			return hosts[i].Comment < hosts[j].Comment
 		}
 		// IPv6 before IPv4
-		iIsV4 := net.ParseIP(hosts[i].ip) != nil && net.ParseIP(hosts[i].ip).To4() != nil
-		jIsV4 := net.ParseIP(hosts[j].ip) != nil && net.ParseIP(hosts[j].ip).To4() != nil
+		iIsV4 := net.ParseIP(hosts[i].IP) != nil && net.ParseIP(hosts[i].IP).To4() != nil
+		jIsV4 := net.ParseIP(hosts[j].IP) != nil && net.ParseIP(hosts[j].IP).To4() != nil
 		if iIsV4 != jIsV4 {
 			return !iIsV4
 		}
-		return hosts[i].ip < hosts[j].ip
+		return hosts[i].IP < hosts[j].IP
 	})
 
 	return hosts, nil
@@ -163,24 +163,24 @@ func buildCompletions(hosts []host) ([]string, map[string]string) {
 	commentCount := make(map[string]int)
 	commentIPCount := make(map[string]int)
 	for _, h := range hosts {
-		commentCount[h.comment]++
-		commentIPCount[h.comment+"/"+h.ip]++
+		commentCount[h.Comment]++
+		commentIPCount[h.Comment+"/"+h.IP]++
 	}
 
 	aliases := make(map[string]string)
 	entries := make([]string, 0, len(hosts))
 	for _, h := range hosts {
-		if h.comment == "" {
-			entries = append(entries, h.value)
+		if h.Comment == "" {
+			entries = append(entries, h.Value)
 			continue
 		}
 
 		// Disambiguate with the target itself, so an alias always means the same target.
-		alias := h.comment
-		if commentCount[h.comment] > 1 {
-			alias = h.comment + "/" + h.ip
+		alias := h.Comment
+		if commentCount[h.Comment] > 1 {
+			alias = h.Comment + "/" + h.IP
 			if commentIPCount[alias] > 1 {
-				for _, f := range strings.Fields(h.value)[1:] {
+				for _, f := range strings.Fields(h.Value)[1:] {
 					if !strings.HasPrefix(f, "-") {
 						alias += "/" + f
 					}
@@ -188,16 +188,16 @@ func buildCompletions(hosts []host) ([]string, map[string]string) {
 			}
 		}
 
-		aliases[alias] = h.value
-		entries = append(entries, fmt.Sprintf("%s\t%s", alias, h.value))
+		aliases[alias] = h.Value
+		entries = append(entries, fmt.Sprintf("%s\t%s", alias, h.Value))
 	}
 	return entries, aliases
 }
 
 // hostCompletions completes hosts by comment and, once something is typed, by IP too.
 // Shells that only match on the value (bash) can thus still complete by IP.
-func hostCompletions(hosts []host, toComplete string) ([]string, map[string]string) {
-	entries, aliases := buildCompletions(hosts)
+func hostCompletions(hosts []host, toComplete string) []string {
+	entries, _ := buildCompletions(hosts)
 	if toComplete != "" {
 		for _, e := range buildIPCompletions(hosts) {
 			if strings.Contains(e, "\t") && strings.HasPrefix(e, toComplete) {
@@ -209,16 +209,16 @@ func hostCompletions(hosts []host, toComplete string) ([]string, map[string]stri
 		// nothing to complete by value, let the shell match on the comments
 		entries = buildIPCompletions(hosts)
 	}
-	return entries, aliases
+	return entries
 }
 
 func buildIPCompletions(hosts []host) []string {
 	entries := make([]string, len(hosts))
 	for i, h := range hosts {
-		if h.comment != "" {
-			entries[i] = fmt.Sprintf("%s\t%s", h.value, h.comment)
+		if h.Comment != "" {
+			entries[i] = fmt.Sprintf("%s\t%s", h.Value, h.Comment)
 		} else {
-			entries[i] = h.value
+			entries[i] = h.Value
 		}
 	}
 	return entries
