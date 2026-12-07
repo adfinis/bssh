@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 
+	"charm.land/log/v2"
 	"github.com/adfinis/bastion-go"
 	"github.com/adfinis/bssh/config"
 	"github.com/adfinis/bssh/openbao"
@@ -14,9 +15,15 @@ import (
 	"github.com/spf13/cobra"
 )
 
+type host struct {
+	ip      string
+	value   string
+	comment string
+}
+
 // completeHosts provides shell completion for bastion host targets.
 // It uses the bastion-go library to query available accesses via the Bastion API.
-func completeHosts(_ *cobra.Command, args []string, _ string) ([]string, cobra.ShellCompDirective) {
+func completeHosts(_ *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 	if len(args) > 0 {
 		return nil, cobra.ShellCompDirectiveNoFileComp
 	}
@@ -26,6 +33,25 @@ func completeHosts(_ *cobra.Command, args []string, _ string) ([]string, cobra.S
 		return nil, cobra.ShellCompDirectiveError
 	}
 
+	hosts, err := fetchHosts(cfg)
+	if err != nil {
+		return nil, cobra.ShellCompDirectiveError
+	}
+
+	entries, aliases := buildCompletions(hosts)
+	if !anyHasPrefix(entries, toComplete) {
+		// complete by ip
+		entries = buildIPCompletions(hosts)
+	}
+
+	if err := writeHostCache(cfg, aliases); err != nil {
+		log.Debug("Failed to write host cache", "error", err)
+	}
+
+	return entries, cobra.ShellCompDirectiveNoFileComp | cobra.ShellCompDirectiveKeepOrder
+}
+
+func fetchHosts(cfg *config.Config) ([]host, error) {
 	var authMethods []bastion.SSHAuthMethod
 	if cfg.OpenBao.Enabled {
 		authMethods = append(authMethods, openbao.WithAuth(cfg))
@@ -45,18 +71,12 @@ func completeHosts(_ *cobra.Command, args []string, _ string) ([]string, cobra.S
 		authMethods...,
 	)
 	if err != nil {
-		return nil, cobra.ShellCompDirectiveError
+		return nil, err
 	}
 
 	accesses, err := client.SelfListAccesses()
 	if err != nil {
-		return nil, cobra.ShellCompDirectiveError
-	}
-
-	type host struct {
-		ip      string
-		value   string
-		comment string
+		return nil, err
 	}
 
 	seen := make(map[string]struct{})
@@ -133,6 +153,43 @@ func completeHosts(_ *cobra.Command, args []string, _ string) ([]string, cobra.S
 		return hosts[i].ip < hosts[j].ip
 	})
 
+	return hosts, nil
+}
+
+// buildCompletions completes hosts by comment and returns the comment -> target mapping.
+func buildCompletions(hosts []host) ([]string, map[string]string) {
+	commentCount := make(map[string]int)
+	commentIPCount := make(map[string]int)
+	for _, h := range hosts {
+		commentCount[h.comment]++
+		commentIPCount[h.comment+"/"+h.ip]++
+	}
+
+	aliases := make(map[string]string)
+	entries := make([]string, 0, len(hosts))
+	seen := make(map[string]int)
+	for _, h := range hosts {
+		if h.comment == "" {
+			entries = append(entries, h.value)
+			continue
+		}
+
+		alias := h.comment
+		if commentCount[h.comment] > 1 {
+			alias = h.comment + "/" + h.ip
+			if commentIPCount[alias] > 1 {
+				seen[alias]++
+				alias = fmt.Sprintf("%s#%d", alias, seen[alias])
+			}
+		}
+
+		aliases[alias] = h.value
+		entries = append(entries, fmt.Sprintf("%s\t%s", alias, h.value))
+	}
+	return entries, aliases
+}
+
+func buildIPCompletions(hosts []host) []string {
 	entries := make([]string, len(hosts))
 	for i, h := range hosts {
 		if h.comment != "" {
@@ -141,6 +198,14 @@ func completeHosts(_ *cobra.Command, args []string, _ string) ([]string, cobra.S
 			entries[i] = h.value
 		}
 	}
+	return entries
+}
 
-	return entries, cobra.ShellCompDirectiveNoFileComp | cobra.ShellCompDirectiveKeepOrder
+func anyHasPrefix(entries []string, prefix string) bool {
+	for _, e := range entries {
+		if strings.HasPrefix(e, prefix) {
+			return true
+		}
+	}
+	return false
 }
