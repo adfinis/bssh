@@ -161,7 +161,7 @@ func root(cmd *cobra.Command, _ []string) {
 		"openbao_enabled", cfg.OpenBao.Enabled,
 	)
 
-	unknownArgs = resolveHostAlias(cfg, unknownArgs)
+	unknownArgs = resolveHostAlias(cfg, unknownArgs, fetchHosts)
 
 	sshParts := strings.Fields(cfg.SSHCommand)
 

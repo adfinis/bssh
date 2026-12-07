@@ -1,8 +1,11 @@
 package main
 
 import (
+	_ "embed"
 	"fmt"
+	"io"
 	"net"
+	"os"
 	"sort"
 	"strings"
 
@@ -38,10 +41,9 @@ func completeHosts(_ *cobra.Command, args []string, toComplete string) ([]string
 		return nil, cobra.ShellCompDirectiveError
 	}
 
-	entries, aliases := buildCompletions(hosts)
-	if !anyHasPrefix(entries, toComplete) {
-		// complete by ip
-		entries = buildIPCompletions(hosts)
+	entries, aliases := hostCompletions(hosts, toComplete)
+	if os.Getenv("BSSH_COMP_SUBSTRING") != "" {
+		entries = substringCompletions(hosts, toComplete)
 	}
 
 	if err := writeHostCache(cfg, aliases); err != nil {
@@ -167,24 +169,45 @@ func buildCompletions(hosts []host) ([]string, map[string]string) {
 
 	aliases := make(map[string]string)
 	entries := make([]string, 0, len(hosts))
-	seen := make(map[string]int)
 	for _, h := range hosts {
 		if h.comment == "" {
 			entries = append(entries, h.value)
 			continue
 		}
 
+		// Disambiguate with the target itself, so an alias always means the same target.
 		alias := h.comment
 		if commentCount[h.comment] > 1 {
 			alias = h.comment + "/" + h.ip
 			if commentIPCount[alias] > 1 {
-				seen[alias]++
-				alias = fmt.Sprintf("%s#%d", alias, seen[alias])
+				for _, f := range strings.Fields(h.value)[1:] {
+					if !strings.HasPrefix(f, "-") {
+						alias += "/" + f
+					}
+				}
 			}
 		}
 
 		aliases[alias] = h.value
 		entries = append(entries, fmt.Sprintf("%s\t%s", alias, h.value))
+	}
+	return entries, aliases
+}
+
+// hostCompletions completes hosts by comment and, once something is typed, by IP too.
+// Shells that only match on the value (bash) can thus still complete by IP.
+func hostCompletions(hosts []host, toComplete string) ([]string, map[string]string) {
+	entries, aliases := buildCompletions(hosts)
+	if toComplete != "" {
+		for _, e := range buildIPCompletions(hosts) {
+			if strings.Contains(e, "\t") && strings.HasPrefix(e, toComplete) {
+				entries = append(entries, e)
+			}
+		}
+	}
+	if !anyHasPrefix(entries, toComplete) {
+		// nothing to complete by value, let the shell match on the comments
+		entries = buildIPCompletions(hosts)
 	}
 	return entries, aliases
 }
@@ -208,4 +231,71 @@ func anyHasPrefix(entries []string, prefix string) bool {
 		}
 	}
 	return false
+}
+
+// substringCompletions matches what is typed anywhere in the alias or target, for
+// shells that only complete by prefix (bash). Prefix matches win, so that the shell
+// can still extend the typed word to the common prefix of the matches.
+func substringCompletions(hosts []host, toComplete string) []string {
+	entries, _ := buildCompletions(hosts)
+	if toComplete == "" {
+		return entries
+	}
+	for _, e := range buildIPCompletions(hosts) {
+		if strings.Contains(e, "\t") {
+			entries = append(entries, e)
+		}
+	}
+
+	toComplete = strings.ToLower(toComplete)
+	var prefixed, contained []string
+	for _, e := range entries {
+		value, _, _ := strings.Cut(strings.ToLower(e), "\t")
+		if strings.HasPrefix(value, toComplete) {
+			prefixed = append(prefixed, e)
+		} else if strings.Contains(value, toComplete) {
+			contained = append(contained, e)
+		}
+	}
+	if len(prefixed) > 0 {
+		return prefixed
+	}
+	return contained
+}
+
+//go:embed completion.bash
+var bashSubstringCompletion string
+
+// writeBashCompletion writes cobra's bash completion script, followed by an override
+// that lets bssh match hosts by substring instead of bash matching them by prefix.
+func writeBashCompletion(w io.Writer) error {
+	if err := rootCmd.GenBashCompletionV2(w, true); err != nil {
+		return err
+	}
+	_, err := io.WriteString(w, bashSubstringCompletion)
+	return err
+}
+
+func init() {
+	// Replaces cobra's default completion command, to ship our own bash script.
+	completionCmd := &cobra.Command{
+		Use:    "completion",
+		Short:  "Generate the autocompletion script for the specified shell",
+		Hidden: true,
+		Args:   cobra.NoArgs,
+	}
+	for shell, gen := range map[string]func(io.Writer) error{
+		"bash": writeBashCompletion,
+		"zsh":  rootCmd.GenZshCompletion,
+		"fish": func(w io.Writer) error { return rootCmd.GenFishCompletion(w, true) },
+	} {
+		completionCmd.AddCommand(&cobra.Command{
+			Use:               shell,
+			Short:             "Generate the autocompletion script for " + shell,
+			Args:              cobra.NoArgs,
+			ValidArgsFunction: cobra.NoFileCompletions,
+			RunE:              func(*cobra.Command, []string) error { return gen(os.Stdout) },
+		})
+	}
+	rootCmd.AddCommand(completionCmd)
 }
