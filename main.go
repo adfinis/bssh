@@ -230,9 +230,32 @@ func root(cmd *cobra.Command, _ []string) {
 	log.Debug("SSH exited", "code", exitCode)
 }
 
+const otpPrompt = "Verification code:"
+
+type otpWatcher struct {
+	seen bool
+	tail []byte
+}
+
+func (w *otpWatcher) Write(p []byte) bool {
+	if w.seen {
+		return true
+	}
+	w.tail = append(w.tail, p...)
+	if bytes.Contains(w.tail, []byte(otpPrompt)) {
+		w.seen = true
+		w.tail = nil
+		return true
+	}
+	if keep := len(otpPrompt) - 1; len(w.tail) > keep {
+		w.tail = append(w.tail[:0], w.tail[len(w.tail)-keep:]...)
+	}
+	return false
+}
+
 func handleOutput(ptmx *os.File, cfg *config.Config) {
 	buf := make([]byte, 4096)
-	var acc bytes.Buffer
+	watcher := &otpWatcher{}
 	// When OTP is disabled, treat it as already handled so the prompt is never
 	// watched for and no callback is invoked.
 	otpDone := !cfg.OTPEnabled
@@ -249,8 +272,7 @@ func handleOutput(ptmx *os.File, cfg *config.Config) {
 					log.Debug("OTP deadline reached without seeing prompt")
 					otpDone = true
 				} else {
-					acc.Write(buf[:n])
-					if bytes.Contains(acc.Bytes(), []byte("Verification code:")) {
+					if watcher.Write(buf[:n]) {
 						log.Debug("OTP prompt detected, fetching code")
 						code, err := callback()
 						if err != nil {
