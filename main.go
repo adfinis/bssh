@@ -117,8 +117,12 @@ func extractUnknownArgs(flags *pflag.FlagSet, args []string) []string {
 
 	for i := 0; i < len(args); i++ {
 		a := args[i]
+		if a == "--" {
+			// Everything after "--" is the remote command: ssh gets it as it is.
+			return append(unknownArgs, args[i:]...)
+		}
 		var f *pflag.Flag
-		if a[0] == '-' {
+		if len(a) > 1 && a[0] == '-' {
 			if a[1] == '-' {
 				f = flags.Lookup(strings.SplitN(a[2:], "=", 2)[0])
 			} else {
