@@ -22,6 +22,14 @@ func TestExtractUnknownArgsKeepsWhatFollowsTheSeparator(t *testing.T) {
 	}
 }
 
+func TestExtractUnknownArgsKeepsABsshFlagAfterTheSeparator(t *testing.T) {
+	args := []string{"bastion", "--", "grep", "-c", "foo", "/var/log/syslog"}
+	want := []string{"bastion", "--", "grep", "-c", "foo", "/var/log/syslog"}
+	if got := extractUnknownArgs(newTestFlags(), args); !slices.Equal(got, want) {
+		t.Fatalf("extractUnknownArgs(%q) = %q, want %q", args, got, want)
+	}
+}
+
 func TestExtractUnknownArgsKeepsAnEmptyArgument(t *testing.T) {
 	args := []string{"", "bastion"}
 	want := []string{"", "bastion"}
